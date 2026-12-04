@@ -165,14 +165,22 @@ jobs:
           -DBUILD_TESTING=OFF
           -DBASALT_MODELS=qwen4exp
           -DCMAKE_CUDA_ARCHITECTURES=120
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
       - name: Build
+        id: compile
         run: cmake --build build --parallel 2
+
+      - name: Cache statistics
+        if: always()
+        run: ccache --show-stats
 
       - name: Package
         run: >
           python tools/package_release.py
-          --tag v0.6.1-pr797-diag
+          --tag v0.6.1-pr797.diag
           --platform windows-x64
           --out dist
 
@@ -181,5 +189,14 @@ jobs:
         with:
           name: basalt-pr797-diag-windows-x64
           path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Rescue compiled executables if later steps fail
+        if: ${{ failure() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: basalt-pr797-diag-executables
+          path: bin/*.exe
           if-no-files-found: error
           retention-days: 7
