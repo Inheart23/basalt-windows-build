@@ -1,0 +1,185 @@
+
+name: Build Basalt Windows Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 240
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout Basalt PR797
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: jesdga95/basalt
+          ref: e117aaecd68ed06d3d4ab82a29cd2f666340b2b0
+          persist-credentials: false
+
+      - name: Install build toolchain
+        uses: ./.github/actions/toolchain
+        with:
+          cuda-version: "13.0.2"
+          cache-key: windows-2022-pr797
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c461a1
+        with:
+          python-version: "3.12"
+
+      - name: Apply diagnostic instrumentation
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8")
+              if s.count(old) != 1:
+                  raise RuntimeError(f"Unexpected source: {path}")
+              p.write_text(s.replace(old, new, 1),
+                           encoding="utf-8", newline="\n")
+
+          ram = "src/core/ram_load.cpp"
+
+          replace(ram, '''    if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
+              if constexpr (platform::kPreferHostVmm) {''',
+          '''    if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
+              const bool trace = bytes >= (1ull << 30);
+              const auto report = [&](const char* phase) {
+                  if (!trace) return;
+                  size_t free_b = 0, total_b = 0;
+                  const cudaError_t rc = cudaMemGetInfo(&free_b, &total_b);
+                  basalt::log::info("basalt diag",
+                      "RAM allocation %s: request %.3f GiB, free VRAM %.3f GiB, CUDA %d (%s)",
+                      phase, bytes / 1073741824.0,
+                      free_b / 1073741824.0,
+                      (int) rc, cudaGetErrorString(rc));
+              };
+              report("before");
+              if constexpr (platform::kPreferHostVmm) {''')
+
+          replace(ram, '''            if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
+                          data_ = vmm::alloc_host(bytes, capacity_);''',
+          '''            const bool known =
+                          query_host_pin_budget(budget, why, /*current_only=*/true);
+                      if (trace)
+                          basalt::log::info("basalt diag",
+                              "DXGI pin allowance %.3f GiB, known=%d: %s",
+                              budget / 1073741824.0, (int) known, why.c_str());
+                      if (!known || bytes <= budget)
+                          data_ = vmm::alloc_host(bytes, capacity_);
+                      if (trace)
+                          basalt::log::info("basalt diag",
+                              "Host VMM result: %s",
+                              data_ ? "success" : "not allocated; pageable fallback");''')
+
+          replace(ram, '''    if (!data_) return false;
+              bytes_ = bytes;
+              return true;
+          }''',
+          '''    report("after");
+              if (trace)
+                  basalt::log::info("basalt diag",
+                      "RAM backing: %s, capacity %.3f GiB",
+                      data_ ? (allocation_pinned_ ? "Host VMM" : "pageable") : "failed",
+                      capacity_ / 1073741824.0);
+              if (!data_) return false;
+              bytes_ = bytes;
+              return true;
+          }''')
+
+          loader = "src/core/loader.cpp"
+
+          replace(loader, '''            if (cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
+                          (void) cudaGetLastError();''',
+          '''            const cudaError_t rc = cudaHostAlloc(
+                          (void**) &alloc, (size_t) (bytes + kAlign),
+                          cudaHostAllocPortable);
+                      if (rc != cudaSuccess) {
+                          basalt::log::error("basalt diag",
+                              "cudaHostAlloc %.3f MiB failed: %d (%s)",
+                              bytes / 1048576.0,
+                              (int) rc, cudaGetErrorString(rc));
+                          (void) cudaGetLastError();''')
+
+          replace(loader, '''    if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;''',
+          '''    const auto snapshot = [](const char* phase) {
+                  size_t free_b = 0, total_b = 0;
+                  const cudaError_t rc = cudaMemGetInfo(&free_b, &total_b);
+                  basalt::log::info("basalt diag",
+                      "%s: free VRAM %.3f GiB, CUDA %d (%s)",
+                      phase, free_b / 1073741824.0,
+                      (int) rc, cudaGetErrorString(rc));
+              };
+              if (any_dev) snapshot("before staging");
+              if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;
+              if (any_dev) snapshot("after staging");''')
+
+          replace(loader, '''        for (int d : devices)
+                      if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+                          err = "cannot select device " + std::to_string(d) + " for the load";
+                          (void) cudaSetDevice(prev_device);
+                          return false;
+                      }''',
+          '''        for (int d : devices) {
+                      const cudaError_t selected = cudaSetDevice(d);
+                      basalt::log::info("basalt diag",
+                          "cudaSetDevice(%d): %d (%s)", d,
+                          (int) selected, cudaGetErrorString(selected));
+
+                      const cudaError_t rc = selected == cudaSuccess
+                          ? cudaDeviceSynchronize() : selected;
+
+                      if (selected == cudaSuccess)
+                          basalt::log::info("basalt diag",
+                              "cudaDeviceSynchronize: %d (%s)",
+                              (int) rc, cudaGetErrorString(rc));
+
+                      if (rc != cudaSuccess) {
+                          err = std::string(selected != cudaSuccess
+                              ? "cudaSetDevice" : "cudaDeviceSynchronize")
+                              + " failed: " + cudaGetErrorString(rc);
+                          (void) cudaSetDevice(prev_device);
+                          return false;
+                      }
+                  }''')
+
+          print("Diagnostic instrumentation applied.")
+          PY
+          git diff --check
+          git diff --stat
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DBASALT_MODELS=qwen4exp
+          -DCMAKE_CUDA_ARCHITECTURES=120
+
+      - name: Build
+        run: cmake --build build --parallel 2
+
+      - name: Package
+        run: >
+          python tools/package_release.py
+          --tag v0.6.1-pr797-diag
+          --platform windows-x64
+          --out dist
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: basalt-pr797-diag-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
